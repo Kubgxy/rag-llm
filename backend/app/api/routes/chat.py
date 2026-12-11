@@ -1,19 +1,29 @@
-from fastapi import APIRouter, HTTPException, Request
+import uuid as uuid_mod
+from fastapi import APIRouter, HTTPException, Request, Depends
 import asyncio
 import re
-from datetime import datetime
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.schemas import ChatRequest, ChatResponse, ChatTitleRequest, CompareRequest, CompareResponse
 from app.services import llm_service, runtime_manager
-
+from app.services import session_service
+from app.database import get_db
+from app.db_models import User
+from app.services.auth_service import get_current_user
+from app.services.guardrails_service import guardrails_service
 
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
 
 @router.post("/single", response_model=ChatResponse)
-async def chat_single(request: ChatRequest, http_request: Request):
+async def chat_single(
+    request: ChatRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
-    ถามคำถามกับ LLM โดยใช้ context จาก Vector Store
+    ถามคำถามกับ LLM โดยใช้ context จาก Vector Store + conversation memory
 
     Args:
         request: ChatRequest ที่มี query, model_name, session_id
@@ -21,6 +31,21 @@ async def chat_single(request: ChatRequest, http_request: Request):
     Returns:
         ChatResponse พร้อมคำตอบจาก LLM (อาจมี thinking blocks)
     """
+    session_uuid = uuid_mod.UUID(request.session_id)
+    # ตรวจสอบสิทธิ์ความเป็นเจ้าของของเซสชัน
+    session = await session_service.get_session(
+        db, session_id=session_uuid, user_id=current_user.id
+    )
+    if session is None:
+        # หากไม่พบเซสชันในระบบ (กรณีพึ่งสร้างห้องแชทใหม่ในหน้าบ้าน) ให้สร้างใน DB ทันที
+        session = await session_service.create_session(
+            db,
+            user_id=current_user.id,
+            title="New Chat",
+            model_name=request.model_name,
+            session_id=session_uuid
+        )
+
     # ลงทะเบียน request สำหรับ tracking
     request_id = runtime_manager.register_request()
     
@@ -33,11 +58,70 @@ async def chat_single(request: ChatRequest, http_request: Request):
             print(f"⚠️ [Chat] Client disconnected before processing (RequestID: {request_id[:8]})")
             raise HTTPException(status_code=499, detail="Client closed request")
 
-        # ถามคำถาม (returns dict with thinking & answer)
+        session_uuid = uuid_mod.UUID(request.session_id)
+
+        # 1. ดึง conversation memory (ดึงเฉพาะประวัติก่อนหน้านี้ ก่อนจะเซฟข้อความปัจจุบัน)
+        memory_context = await session_service.get_conversation_memory(db, session_id=session_uuid)
+
+        # 2. บันทึก user message ลง DB
+        await session_service.save_message(
+            db, session_id=session_uuid, role="user",
+            content=request.query, model_name=request.model_name,
+        )
+
+        # 2.5 Security check (Input Guardrails + RBAC)
+        system_session_id = session.system_session_id if session else None
+        
+        guard_res = await guardrails_service.check_input_guardrails(
+            db=db,
+            user=current_user,
+            system_session_id=system_session_id,
+            query=request.query
+        )
+        
+        if not guard_res["allowed"]:
+            blocked_reason = guard_res["reason"]
+            
+            # บันทึก assistant message แจ้งเตือนปฏิเสธลง DB
+            await session_service.save_message(
+                db, session_id=session_uuid, role="assistant",
+                content=blocked_reason,
+                thinking="[Blocked by Guardrails]",
+                model_name=request.model_name,
+                citations=[]
+            )
+            
+            return ChatResponse(
+                query=request.query,
+                thinking="[Blocked by Guardrails]",
+                answer=blocked_reason,
+                model_name=request.model_name,
+                citations=[]
+            )
+
+        # 3. ถามคำถาม (พร้อม memory context และ filter_employee_email)
+        filter_employee_email = guard_res["filter_employee_email"]
+        
         result = await llm_service.query_with_context(
             query=request.query,
             session_id=request.session_id,
-            model_name=request.model_name
+            model_name=request.model_name,
+            memory_context=memory_context,
+            filter_employee_email=filter_employee_email,
+        )
+
+        # 3.5 Output Guardrails (PII Masking)
+        raw_answer = result.get("answer", "")
+        redacted_answer = await guardrails_service.redact_pii(db, raw_answer)
+        result["answer"] = redacted_answer
+
+        # 4. บันทึก assistant response ลง DB
+        await session_service.save_message(
+            db, session_id=session_uuid, role="assistant",
+            content=result.get("answer", ""),
+            thinking=result.get("thinking"),
+            model_name=request.model_name,
+            citations=result.get("citations"),
         )
 
         return ChatResponse(
@@ -64,7 +148,11 @@ async def chat_single(request: ChatRequest, http_request: Request):
 
 
 @router.post("/suggest-title")
-async def suggest_title(request: ChatTitleRequest):
+async def suggest_title(
+    request: ChatTitleRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     สร้างชื่อแชทที่กระชับจากประโยคแรกของผู้ใช้
 
@@ -74,6 +162,14 @@ async def suggest_title(request: ChatTitleRequest):
     Returns:
         JSON with 'title' key (max 30 chars)
     """
+    if request.session_id:
+        session_uuid = uuid_mod.UUID(request.session_id)
+        session = await session_service.get_session(
+            db, session_id=session_uuid, user_id=current_user.id
+        )
+        if session is None:
+            raise HTTPException(status_code=404, detail="ไม่พบแชทเซสชันนี้")
+
     try:
         print(f"📝 [API] กำลังสร้างชื่อแชทจาก: {request.query[:50]}...")
 
@@ -103,54 +199,40 @@ async def suggest_title(request: ChatTitleRequest):
         title_text = ' '.join(title_text.split())[:25].strip()
         print(f"✅ [Title] สร้างชื่อสำเร็จ: {title_text}")
 
+        if request.session_id:
+            await session_service.update_session(
+                db,
+                session_id=session_uuid,
+                user_id=current_user.id,
+                title=title_text
+            )
+
         return {"title": title_text}
 
     except Exception as e:
         print(f"❌ [Title Error] {str(e)}")
         # Return fallback title
         fallback_title = request.query[:30].strip()
+        if request.session_id:
+            try:
+                await session_service.update_session(
+                    db,
+                    session_id=session_uuid,
+                    user_id=current_user.id,
+                    title=fallback_title
+                )
+            except Exception as update_err:
+                print(f"⚠️ [Title Update Fallback Error] {str(update_err)}")
         return {"title": fallback_title}
 
 
-@router.put("/session/{session_id}/title")
-async def update_session_title(session_id: str, request_data: dict):
-    """
-    บันทึกหรืออัปเดตชื่อเรื่องของห้องแชทใน PostgreSQL
-
-    Args:
-        session_id: Session ID
-        request_data: dict ที่มี key 'title'
-    """
-    title = request_data.get("title")
-    if not title:
-        raise HTTPException(status_code=400, detail="กรุณาระบุชื่อเรื่อง (title)")
-
-    from app.services.database import engine
-    from app.models.db_models import ChatSession
-    from sqlmodel import Session as SQLSession
-
-    try:
-        with SQLSession(engine) as db_session:
-            session_obj = db_session.get(ChatSession, session_id)
-            if not session_obj:
-                session_obj = ChatSession(id=session_id, title=title)
-            else:
-                session_obj.title = title
-                session_obj.updated_at = datetime.utcnow()
-            
-            db_session.add(session_obj)
-            db_session.commit()
-            print(f"📝 [Database] อัปเดตหัวข้อเซสชัน {session_id} เป็น: '{title}'")
-            
-        return {"status": "success", "session_id": session_id, "title": title}
-    except Exception as e:
-        print(f"❌ [Database Error] ไม่สามารถอัปเดตชื่อเซสชันได้: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"เกิดข้อผิดพลาด: {str(e)}")
-
-
-
 @router.post("/compare", response_model=CompareResponse)
-async def chat_compare(request: CompareRequest, http_request: Request):
+async def chat_compare(
+    request: CompareRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     ถามคำถามเดียวกันกับ 2 โมเดลแล้วเปรียบเทียบ
 
@@ -160,6 +242,22 @@ async def chat_compare(request: CompareRequest, http_request: Request):
     Returns:
         CompareResponse พร้อมคำตอบจากทั้ง 2 โมเดล
     """
+    session_uuid = uuid_mod.UUID(request.session_id)
+    # ตรวจสอบสิทธิ์ความเป็นเจ้าของของเซสชัน
+    session = await session_service.get_session(
+        db, session_id=session_uuid, user_id=current_user.id
+    )
+    if session is None:
+        # หากไม่พบเซสชันในระบบ (กรณีพึ่งสร้างห้องแชทใหม่ในหน้าบ้าน) ให้สร้างใน DB ทันที
+        session = await session_service.create_session(
+            db,
+            user_id=current_user.id,
+            title="New Chat",
+            session_type="arena",
+            model_name=request.model_a,
+            session_id=session_uuid
+        )
+
     # ลงทะเบียน request สำหรับ tracking
     request_id = runtime_manager.register_request()
     
@@ -175,19 +273,66 @@ async def chat_compare(request: CompareRequest, http_request: Request):
             print(f"⚠️ [Compare] Client disconnected before processing")
             raise HTTPException(status_code=499, detail="Client closed request")
 
+        session_uuid = uuid_mod.UUID(request.session_id)
+
+        # ดึง conversation memory
+        memory_context = await session_service.get_conversation_memory(db, session_id=session_uuid)
+
+        # 2.5 Security check (Input Guardrails + RBAC)
+        system_session_id = session.system_session_id if session else None
+        
+        guard_res = await guardrails_service.check_input_guardrails(
+            db=db,
+            user=current_user,
+            system_session_id=system_session_id,
+            query=request.query
+        )
+        
+        if not guard_res["allowed"]:
+            blocked_reason = guard_res["reason"]
+            return CompareResponse(
+                query=request.query,
+                response_a=ChatResponse(
+                    query=request.query,
+                    thinking="[Blocked by Guardrails]",
+                    answer=blocked_reason,
+                    model_name=request.model_a,
+                    citations=[]
+                ),
+                response_b=ChatResponse(
+                    query=request.query,
+                    thinking="[Blocked by Guardrails]",
+                    answer=blocked_reason,
+                    model_name=request.model_b,
+                    citations=[]
+                )
+            )
+
+        filter_employee_email = guard_res["filter_employee_email"]
+
         # Query ทั้ง 2 โมเดลพร้อมกัน
         result_a, result_b = await asyncio.gather(
             llm_service.query_with_context(
                 query=request.query,
                 session_id=request.session_id,
-                model_name=request.model_a
+                model_name=request.model_a,
+                memory_context=memory_context,
+                filter_employee_email=filter_employee_email,
             ),
             llm_service.query_with_context(
                 query=request.query,
                 session_id=request.session_id,
-                model_name=request.model_b
+                model_name=request.model_b,
+                memory_context=memory_context,
+                filter_employee_email=filter_employee_email,
             )
         )
+
+        # 3.5 Output Guardrails (PII Masking)
+        redacted_a = await guardrails_service.redact_pii(db, result_a.get("answer", ""))
+        redacted_b = await guardrails_service.redact_pii(db, result_b.get("answer", ""))
+        result_a["answer"] = redacted_a
+        result_b["answer"] = redacted_b
 
         print(f"📊 [Result A] answer length: {len(result_a.get('answer', ''))}, content: '{result_a.get('answer', '')[:50]}'...")
         print(f"📊 [Result B] answer length: {len(result_b.get('answer', ''))}, content: '{result_b.get('answer', '')[:50]}'...")

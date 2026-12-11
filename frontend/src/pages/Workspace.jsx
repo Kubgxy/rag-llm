@@ -12,6 +12,7 @@ import CompareToggle from '../components/chat/CompareToggle.jsx'
 import NormalLayout from '../components/layout/NormalLayout.jsx'
 import CompareLayout from '../components/layout/CompareLayout.jsx'
 import PdfViewerModal from '../components/layout/PdfViewerModal.jsx'
+import UserProfileMenu from '../components/auth/UserProfileMenu.jsx'
 
 export default function Workspace() {
   const { sessionId } = useParams()
@@ -22,7 +23,7 @@ export default function Workspace() {
   const { messages, isLoading, sendMessage } = useChat()
   const { toggleThinkingExpanded } = useChatStore()
   const { chatTitle, setChatTitle } = useSessionStore()
-  const { updateSessionTitle } = useChatHistoryStore()
+  const { updateSessionTitle, fetchHistoryFromBackend } = useChatHistoryStore()
   const { documents, previewPdfFile, previewPdfPage, clearPreviewPdf } = useDocumentStore()
   const chatEndRef = useRef(null)
 
@@ -34,6 +35,10 @@ export default function Workspace() {
   const [isDarkMode, setIsDarkMode] = useState(false)
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editTitle, setEditTitle] = useState('')
+
+  // ดึงข้อมูลสำหรับ System Session (ถ้ามี)
+  const sessionData = useChatHistoryStore(state => state.history[sessionId])
+  const systemSessionId = sessionData?.systemSessionId || null
 
   // Initialize theme from localStorage/system preference
   useEffect(() => {
@@ -80,13 +85,32 @@ export default function Workspace() {
           selectedWebSourceUrls: [],
         })
       } else {
-        // Create new session or empty state
-        useChatStore.getState().clearMessages()
-        useSessionStore.setState({ chatTitle: 'New Chat' })
-        useDocumentStore.getState().clearDocuments()
+        // ถ้าไม่พบในประวัติเครื่อง ให้ลองดึงประวัติล่าสุดจากเซิร์ฟเวอร์ก่อน
+        fetchHistoryFromBackend().then(() => {
+          const updatedSessionData = useChatHistoryStore.getState().history[sessionId]
+          if (updatedSessionData) {
+            useChatStore.setState({ messages: updatedSessionData.messages || [] })
+            useSessionStore.setState({ chatTitle: updatedSessionData.title || 'New Chat' })
+            useDocumentStore.setState({
+              documents: updatedSessionData.documents || [],
+              importedWebSources: updatedSessionData.importedWebSources || [],
+              summary: updatedSessionData.summary || null,
+              mindmapNodes: updatedSessionData.mindmapNodes || [],
+              mindmapEdges: updatedSessionData.mindmapEdges || [],
+              webSearchQuery: '',
+              webSearchResults: [],
+              selectedWebSourceUrls: [],
+            })
+          } else {
+            // Create new session or empty state
+            useChatStore.getState().clearMessages()
+            useSessionStore.setState({ chatTitle: 'New Chat' })
+            useDocumentStore.getState().clearDocuments()
+          }
+        })
       }
     }
-  }, [sessionId])
+  }, [sessionId, fetchHistoryFromBackend])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -123,7 +147,7 @@ export default function Workspace() {
       <header className="h-16 bg-white dark:bg-surface-900 border-b border-surface-200 dark:border-surface-800 flex items-center justify-between px-4 shrink-0 z-20 shadow-sm">
         <div className="flex items-center gap-2 flex-1 min-w-0">
           <button
-            onClick={() => navigate('/')}
+            onClick={() => navigate('/workspace')}
             className="p-1.5 hover:bg-surface-100 dark:hover:bg-surface-800 rounded-lg text-surface-500 transition-colors shrink-0"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -165,13 +189,20 @@ export default function Workspace() {
               <span className="font-semibold text-surface-900 dark:text-white truncate">
                 {chatTitle || t('workspaceSessionFallback')}
               </span>
-              <button
-                onClick={startEditingTitle}
-                className="p-1.5 hover:bg-surface-100 dark:hover:bg-surface-800 rounded-lg text-surface-400 hover:text-primary-600 dark:hover:text-primary-400 transition-all opacity-0 group-hover:opacity-100 shrink-0"
-                title={t('workspaceEditTitle')}
-              >
-                <Pencil className="w-4 h-4" />
-              </button>
+              {!systemSessionId && (
+                <button
+                  onClick={startEditingTitle}
+                  className="p-1.5 hover:bg-surface-100 dark:hover:bg-surface-800 rounded-lg text-surface-400 hover:text-primary-600 dark:hover:text-primary-400 transition-all opacity-0 group-hover:opacity-100 shrink-0"
+                  title={t('workspaceEditTitle')}
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+              )}
+              {systemSessionId && (
+                <span className="ml-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/40">
+                  {lang === 'th' ? 'ระบบองค์กร' : 'Enterprise Shared'}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -179,7 +210,9 @@ export default function Workspace() {
         {/* Toolbar: Model Selector + Compare Toggle + Theme Toggle */}
         <div className="flex items-center gap-3">
           <ModelSelector />
-          <CompareToggle isCompareMode={isCompareMode} onToggle={handleToggleCompare} />
+          {!systemSessionId && (
+            <CompareToggle isCompareMode={isCompareMode} onToggle={handleToggleCompare} />
+          )}
           
           <button
             onClick={toggleLanguage}
@@ -197,6 +230,7 @@ export default function Workspace() {
           >
             {isDarkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
           </button>
+          <UserProfileMenu />
         </div>
 
         {/* Mobile toggles */}

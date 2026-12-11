@@ -14,6 +14,7 @@ from .models import (
     ActionType,
     ActionGenerateRequest,
     ActionGenerateResponse,
+    ActionUpdateRequest,
     ErrorResponse,
     Mindmap,
     MindmapNode,
@@ -23,6 +24,21 @@ from .models import (
     WebSearchResponse,
     WebImportRequest,
     WebImportResponse,
+    # Auth
+    UserRegisterRequest,
+    UserLoginRequest,
+    TokenResponse,
+    RefreshTokenRequest,
+    UserResponse,
+    # Sessions
+    ChatSessionCreateRequest,
+    ChatSessionUpdateRequest,
+    ChatSessionResponse,
+    ChatMessageResponse,
+    DocumentResponse,
+    # System Sessions
+    SystemSessionResponse,
+    SyncHistoryResponse,
 )
 
 __all__ = [
@@ -41,6 +57,7 @@ __all__ = [
     "ActionType",
     "ActionGenerateRequest",
     "ActionGenerateResponse",
+    "ActionUpdateRequest",
     "ErrorResponse",
     "Mindmap",
     "MindmapNode",
@@ -50,4 +67,19 @@ __all__ = [
     "WebSearchResponse",
     "WebImportRequest",
     "WebImportResponse",
+    # Auth
+    "UserRegisterRequest",
+    "UserLoginRequest",
+    "TokenResponse",
+    "RefreshTokenRequest",
+    "UserResponse",
+    # Sessions
+    "ChatSessionCreateRequest",
+    "ChatSessionUpdateRequest",
+    "ChatSessionResponse",
+    "ChatMessageResponse",
+    "DocumentResponse",
+    # System Sessions
+    "SystemSessionResponse",
+    "SyncHistoryResponse",
 ]

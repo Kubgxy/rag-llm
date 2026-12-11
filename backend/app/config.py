@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "RAG LLM Backend"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = True
-
+ 
     # Server settings
     HOST: str = "0.0.0.0"
     PORT: int = 8000
@@ -21,21 +21,9 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploaded_docs"
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
 
-    # PostgreSQL settings
-    POSTGRES_HOST: str = "localhost"
-    POSTGRES_PORT: int = 5433
-    POSTGRES_USER: str = "postgres"
-    POSTGRES_PASSWORD: str = "postgres"
-    POSTGRES_DB: str = "rag_llm"
-
-    @property
-    def DATABASE_URL(self) -> str:
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-
-    @property
-    def ASYNC_DATABASE_URL(self) -> str:
-        return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-
+    # PostgreSQL + pgvector
+    DATABASE_URL: str = "postgresql+asyncpg://raguser:ragpass@127.0.0.1:5433/ragllm"
+    DATABASE_URL_SYNC: str = "postgresql+psycopg2://raguser:ragpass@127.0.0.1:5433/ragllm"
 
     # Ollama settings
     OLLAMA_HOST: str = "http://localhost:11434"
@@ -50,9 +38,10 @@ class Settings(BaseSettings):
     # CPU_LLM_NUM_CTX: int = 4096
     # CPU_LLM_NUM_PREDICT: int = 256
     LLM_NUM_CTX: int = 16384
-    CPU_LLM_NUM_CTX: int = 8192
-    CPU_LLM_NUM_PREDICT: int = 512
+    CPU_LLM_NUM_CTX: int = 4096
+    CPU_LLM_NUM_PREDICT: int = 1024
     LLM_REQUEST_TIMEOUT: float = 600.0
+    
 
     # Embedding settings
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
@@ -68,9 +57,19 @@ class Settings(BaseSettings):
     # Query settings
     SIMILARITY_TOP_K: int = 6 #4
     CPU_SIMILARITY_TOP_K: int = 2
+
+    # JWT Auth
+    JWT_SECRET_KEY: str = "change-me-in-production-use-a-long-random-string"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # Conversation Memory
+    CONVERSATION_MEMORY_LIMIT: int = 15
+    CONVERSATION_MEMORY_MAX_TOKENS: int = 4096
     
     # Web search settings
-    TAVILY_API_KEY: str = ""
+    TAVILY_API_KEY: str = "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"
 
     class Config:
         env_file = ".env"
