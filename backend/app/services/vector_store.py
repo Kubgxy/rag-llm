@@ -1,10 +1,9 @@
-import chromadb
 import os
 import pickle
 import asyncio
 from llama_index.core import Settings, StorageContext
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.vector_stores.chroma import ChromaVectorStore
+from llama_index.vector_stores.postgres import PGVectorStore
 from llama_index.retrievers.bm25 import BM25Retriever
 from pythainlp.tokenize import word_tokenize
 from app.config import settings
@@ -16,17 +15,17 @@ def thai_tokenizer(text: str):
 
 
 class VectorStoreManager:
-    """Service สำหรับจัดการ Chroma Vector Store"""
+    """Service สำหรับจัดการ PostgreSQL pgvector (ทดแทน ChromaDB)"""
 
     def __init__(self):
-        self.client = None
         self.embedding_model = None
         
         # In-memory store for BM25 Retrievers
         self.bm25_retrievers = {}
         self.bm25_nodes = {}
-        # Path for persisting BM25 retrievers
-        self.bm25_persist_dir = os.path.join(os.path.dirname(settings.CHROMA_PATH), "bm25")
+        
+        # ย้ายจากโฟลเดอร์โครม่าเดิม มาตั้งค่าเก็บเฉพาะ BM25 Cache ในเวิร์กสเปซ
+        self.bm25_persist_dir = os.path.join("vector_cache", "bm25")
         os.makedirs(self.bm25_persist_dir, exist_ok=True)
         
         self._initialize_embedding()
@@ -40,43 +39,42 @@ class VectorStoreManager:
         Settings.embed_model = self.embedding_model
         print("✅ Embedding Model พร้อมใช้งาน")
 
-    def get_client(self) -> chromadb.ClientAPI:
-        """สร้างหรือคืนค่า Chroma Client"""
-        if self.client is None:
-            print(f"🔗 กำลังเชื่อมต่อ ChromaDB ที่: {settings.CHROMA_PATH}")
-            self.client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
-        return self.client
-
     def get_session_storage(self, session_id: str, for_sync: bool = False) -> StorageContext:
         """
-        สร้าง Storage Context สำหรับ session นั้นๆ
+        สร้าง Storage Context สำหรับ session นั้นๆ โดยชี้ไปที่ pgvector บน PostgreSQL
 
         Args:
-            session_id: Session ID ที่ต้องการสร้าง collection
-            for_sync: True = สำหรับ sync operations (document indexing), False = สำหรับ async (queries)
+            session_id: Session ID ที่ต้องการสร้างตารางเวกเตอร์
+            for_sync: ละไว้เพื่อเข้าคู่กับโค้ดเดิม
 
         Returns:
-            StorageContext ที่พร้อมใช้งาน
+            StorageContext ที่เชื่อม pgvector พร้อมใช้งาน
         """
-        collection_name = f"chat_{session_id.lower().replace('-', '_')}"
-        print(f"📦 [VectorStore] สร้าง storage สำหรับ session: {session_id}")
-        print(f"   Collection name: {collection_name}")
+        # เปลี่ยนไอดีเซสชันเป็นชื่อตารางฐานข้อมูลที่ถูกต้องตามกฎระเบียบของ SQL
+        table_name = f"embeddings_{session_id.lower().replace('-', '_')}"
+        print(f"📦 [VectorStore] สร้างเวกเตอร์สำหรับเซสชัน: {session_id}")
+        print(f"   ตารางจัดเก็บ: {table_name}")
 
-        client = self.get_client()
-        chroma_collection = client.get_or_create_collection(name=collection_name)
-        
-        vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
+        # สร้าง LlamaIndex PGVectorStore เชื่อมต่อกับคอนเทนเนอร์ฐานข้อมูล
+        vector_store = PGVectorStore.from_params(
+            host=settings.POSTGRES_HOST,
+            port=settings.POSTGRES_PORT,
+            database=settings.POSTGRES_DB,
+            user=settings.POSTGRES_USER,
+            password=settings.POSTGRES_PASSWORD,
+            table_name=table_name,
+            embed_dim=1024,  # BAAI/bge-m3 มีมิติขนาดเวกเตอร์เท่ากับ 1024 (คงที่)
+            hybrid_search=False  # เราแยกไปทำ BM25 ระดับสูงแบบผสมเอง
+        )
 
-        print(f"✅ [VectorStore] สร้าง vector store เรียบร้อย")
+        print(f"✅ [VectorStore] เชื่อมโยง pgvector สำเร็จ")
         return StorageContext.from_defaults(vector_store=vector_store)
 
     def save_bm25_retriever(self, session_id: str, retriever: BM25Retriever):
         """บันทึก BM25 Retriever สำหรับ session นั้น"""
         self.bm25_retrievers[session_id] = retriever
-        # Save exact dict state instead of pickling the whole C-Object retriever
         persist_path = os.path.join(self.bm25_persist_dir, f"bm25_{session_id}.pkl")
         try:
-            # Save the object using its built-in persist method if available, else pickle
             if hasattr(retriever, 'persist'):
                 retriever.persist(persist_path)
             else:
@@ -137,16 +135,13 @@ class VectorStoreManager:
         persist_path = os.path.join(self.bm25_persist_dir, f"bm25_{session_id}.pkl")
         if os.path.exists(persist_path):
             try:
-                # ถ้า path ที่เซฟเป็น Directory (จากการใช้ retriever.persist)
                 if os.path.isdir(persist_path):
                     from llama_index.retrievers.bm25 import BM25Retriever
                     retriever = BM25Retriever.from_persist_dir(persist_path)
                 else:
-                    # กรณีเป็นไฟล์ Pickle ธรรมดา
                     with open(persist_path, 'rb') as f:
                         retriever = pickle.load(f)
                     
-                # Re-attach custom tokenizer just in case
                 if hasattr(retriever, 'tokenizer'):
                     retriever.tokenizer = thai_tokenizer
                 
@@ -159,15 +154,13 @@ class VectorStoreManager:
         return None
 
     def close(self):
-        """ปิดการเชื่อมต่อหรือเคลียร์ทรัพยากร (เพื่อความปลอดภัยในการ shutdown)"""
-        print("🔌 [VectorStore] ปิดการเชื่อมต่อเรียบร้อย")
+        """ปิดการเชื่อมต่อหรือเคลียร์ทรัพยากร"""
+        print("🔌 [VectorStore] เคลียร์ทรัพยากรเรียบร้อย")
         self.bm25_retrievers.clear()
         self.bm25_nodes.clear()
-        self.client = None
 
 
 # Singleton instance
 vector_store_manager = VectorStoreManager()
 # Alias for backwards compatibility
 vector_store_service = vector_store_manager
-

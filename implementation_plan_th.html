@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>แผนงานย้ายสู่ PostgreSQL + pgvector & Chat Memory</title>
+    <!-- นำเข้า Google Fonts ภาษาไทย และ JetBrains Mono สำหรับโค้ด -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    
+    <style>
+        /* สไตล์หลักและระบบสีธีมมืดสุดพรีเมียม */
+        :root {
+            --bg-primary: #0b0f19;
+            --bg-secondary: #131a2b;
+            --bg-tertiary: #1e2942;
+            --accent-cyan: #22d3ee;
+            --accent-blue: #3b82f6;
+            --accent-emerald: #10b981;
+            --accent-rose: #f43f5e;
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+            --border-color: #334155;
+            --font-main: 'IBM Plex Sans Thai', sans-serif;
+            --font-code: 'JetBrains Mono', monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-primary);
+            color: var(--text-main);
+            font-family: var(--font-main);
+            line-height: 1.6;
+            padding: 2rem 1rem;
+            min-height: 100vh;
+        }
+
+        .container {
+            max-width: 1000px;
+            margin: 0 auto;
+        }
+
+        /* หัวข้อเว็บแบบไล่เฉดสีล้ำสมัย */
+        header {
+            text-align: center;
+            margin-bottom: 3rem;
+            position: relative;
+        }
+
+        header::after {
+            content: '';
+            position: absolute;
+            bottom: -15px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 150px;
+            height: 3px;
+            background: linear-gradient(90deg, var(--accent-cyan), var(--accent-blue));
+            border-radius: 9px;
+        }
+
+        h1 {
+            font-size: 2.2rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, #e0f2fe 30%, #38bdf8 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 0.5rem;
+        }
+
+        .subtitle {
+            color: var(--text-muted);
+            font-size: 1.1rem;
+            font-weight: 400;
+        }
+
+        /* ส่วนกล่องเตือนความจำและรีวิว (Alert Boxes) */
+        .alert-section {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.2rem;
+            margin-bottom: 2.5rem;
+        }
+
+        @media (min-width: 768px) {
+            .alert-section {
+                grid-template-columns: repeat(3, 1fr);
+            }
+        }
+
+        .alert-card {
+            background-color: var(--bg-secondary);
+            border-radius: 12px;
+            padding: 1.5rem;
+            border-left: 4px solid var(--border-color);
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+            transition: transform 0.3s ease;
+        }
+
+        .alert-card:hover {
+            transform: translateY(-4px);
+        }
+
+        .alert-card.important {
+            border-left-color: var(--accent-cyan);
+        }
+
+        .alert-card.warning {
+            border-left-color: var(--accent-rose);
+        }
+
+        .alert-card.tip {
+            border-left-color: var(--accent-emerald);
+        }
+
+        .alert-card h3 {
+            font-size: 1.1rem;
+            font-weight: 600;
+            margin-bottom: 0.75rem;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .alert-card.important h3 { color: var(--accent-cyan); }
+        .alert-card.warning h3 { color: var(--accent-rose); }
+        .alert-card.tip h3 { color: var(--accent-emerald); }
+
+        .alert-card p {
+            font-size: 0.9rem;
+            color: var(--text-muted);
+        }
+
+        /* แถบเมนูด้านข้างแบบแท็บเพื่อความสะดวกในการดู */
+        .tabs {
+            display: flex;
+            gap: 0.5rem;
+            margin-bottom: 1.5rem;
+            overflow-x: auto;
+            padding-bottom: 0.5rem;
+        }
+
+        .tab-btn {
+            background-color: var(--bg-secondary);
+            color: var(--text-muted);
+            border: 1px solid var(--border-color);
+            padding: 0.75rem 1.5rem;
+            border-radius: 8px;
+            cursor: pointer;
+            font-family: var(--font-main);
+            font-weight: 500;
+            font-size: 0.95rem;
+            white-space: nowrap;
+            transition: all 0.25s ease;
+        }
+
+        .tab-btn:hover {
+            background-color: var(--bg-tertiary);
+            color: var(--text-main);
+        }
+
+        .tab-btn.active {
+            background-color: var(--accent-blue);
+            color: var(--text-main);
+            border-color: var(--accent-blue);
+            box-shadow: 0 0 15px rgba(59, 130, 246, 0.4);
+        }
+
+        /* เนื้อหาในแท็บ */
+        .tab-content {
+            display: none;
+            background-color: var(--bg-secondary);
+            border-radius: 16px;
+            padding: 2rem;
+            border: 1px solid var(--border-color);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+            animation: fadeIn 0.4s ease forwards;
+        }
+
+        .tab-content.active {
+            display: block;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        h2 {
+            font-size: 1.5rem;
+            margin-bottom: 1.5rem;
+            color: var(--text-main);
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 0.75rem;
+        }
+
+        /* โครงสร้างโค้ดแบบ Terminal สุดเท่ */
+        pre {
+            background-color: #05070c;
+            border: 1px solid #1e293b;
+            padding: 1.25rem;
+            border-radius: 10px;
+            overflow-x: auto;
+            margin: 1rem 0 1.5rem 0;
+            position: relative;
+        }
+
+        code {
+            font-family: var(--font-code);
+            font-size: 0.875rem;
+            color: #38bdf8;
+        }
+
+        .code-title {
+            font-family: var(--font-code);
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            background-color: var(--bg-tertiary);
+            padding: 0.25rem 0.75rem;
+            border-radius: 4px;
+            display: inline-block;
+            margin-bottom: 0.5rem;
+        }
+
+        /* จุดประสงค์ย่อย */
+        .step-list {
+            list-style: none;
+        }
+
+        .step-item {
+            margin-bottom: 1.25rem;
+            padding-left: 1.5rem;
+            position: relative;
+        }
+
+        .step-item::before {
+            content: "✦";
+            color: var(--accent-cyan);
+            position: absolute;
+            left: 0;
+            top: 0;
+        }
+
+        .step-item strong {
+            color: var(--text-main);
+            display: inline-block;
+            margin-bottom: 0.25rem;
+        }
+
+        .step-item p {
+            font-size: 0.925rem;
+            color: var(--text-muted);
+        }
+
+        .badge {
+            background-color: var(--bg-tertiary);
+            color: var(--accent-cyan);
+            padding: 0.2rem 0.6rem;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            border: 1px solid var(--border-color);
+        }
+
+        .badge.new {
+            background-color: rgba(16, 185, 129, 0.1);
+            color: var(--accent-emerald);
+            border-color: rgba(16, 185, 129, 0.2);
+        }
+
+        .badge.modify {
+            background-color: rgba(59, 130, 246, 0.1);
+            color: var(--accent-blue);
+            border-color: rgba(59, 130, 246, 0.2);
+        }
+
+        /* กล่องตรวจสอบพอร์ต */
+        .question-box {
+            background-color: var(--bg-tertiary);
+            padding: 1.25rem;
+            border-radius: 8px;
+            border: 1px dashed var(--accent-cyan);
+            margin-top: 1.5rem;
+        }
+
+        .question-box h4 {
+            color: var(--accent-cyan);
+            margin-bottom: 0.5rem;
+        }
+
+        .question-box p {
+            font-size: 0.9rem;
+            color: var(--text-main);
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <h1>แผนงานย้ายฐานข้อมูล RAG สู่ PostgreSQL + pgvector</h1>
+        <p class="subtitle">และการพัฒนาระบบจดจำข้อความแชทประวัติสนทนาในแต่ละเซสชัน (Chat Memory)</p>
+    </header>
+
+    <!-- กล่องแจ้งเตือน/ข้อมูลสำคัญระดับ P0 -->
+    <section class="alert-section">
+        <div class="alert-card important">
+            <h3>🐳 Docker Desktop</h3>
+            <p><strong>จำเป็นอย่างยิ่ง:</strong> เนื่องจาก pgvector รันอยู่บนฐานข้อมูล PostgreSQL คุณต้องเปิดใช้ Docker Desktop บนเครื่อง Windows ของคุณตลอดเวลาในระหว่างพัฒนา</p>
+        </div>
+        <div class="alert-card warning">
+            <h3>⚠️ ข้อมูลเอกสารเดิม</h3>
+            <p><strong>ต้องอัปโหลดใหม่:</strong> การเปลี่ยนผ่านจาก ChromaDB สู่ PostgreSQL จะล้างเวกเตอร์เก่าทั้งหมดในเครื่อง คุณจะต้องทำการอัปโหลด PDF เข้าเซสชันใหม่อีกครั้ง</p>
+        </div>
+        <div class="alert-card tip">
+            <h3>⚡ SQLModel Framework</h3>
+            <p><strong>สะดวกและปลอดภัย:</strong> เราจะใช้ไลบรารี SQLModel (ตัวรวมร่าง Pydantic + SQLAlchemy) ซึ่งช่วยสร้างตารางฐานข้อมูลและจัดการประวัติการคุยให้โดยอัตโนมัติเมื่อรันเซิร์ฟเวอร์</p>
+        </div>
+    </section>
+
+    <!-- แถบเลือกแท็บแผนงาน -->
+    <div class="tabs">
+        <button class="tab-btn active" onclick="openTab(event, 'tab-infra')">🐳 1. ระบบจำลอง (Docker Setup)</button>
+        <button class="tab-btn" onclick="openTab(event, 'tab-db')">💾 2. ฐานข้อมูล (DB Schema)</button>
+        <button class="tab-btn" onclick="openTab(event, 'tab-code')">🛠️ 3. การเปลี่ยนโค้ด (Proposed Changes)</button>
+        <button class="tab-btn" onclick="openTab(event, 'tab-verify')">✅ 4. วิธีการทดสอบ (Verification)</button>
+    </div>
+
+    <!-- แท็บที่ 1: Infrastructure -->
+    <div id="tab-infra" class="tab-content active">
+        <h2>ระบบจำลองตู้คอนเทนเนอร์ฐานข้อมูล (Docker Compose)</h2>
+        <p style="color: var(--text-muted); margin-bottom: 1.5rem;">เราจะสร้างไฟล์รันฐานข้อมูลที่โฟลเดอร์รากของโปรเจกต์ เพื่อดึงฐานข้อมูล PostgreSQL ที่มีโมดูล pgvector สำเร็จรูปมาเปิดบริการในเครื่องคอมพิวเตอร์ของคุณแบบออฟไลน์</p>
+        
+        <span class="badge new">สร้างใหม่</span> <span class="code-title">/docker-compose.yml</span>
+        <pre><code>version: '3.8'
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16 # ดึงตัวติดตั้ง PostgreSQL 16 + pgvector สำเร็จรูป
+    container_name: rag_postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rag_llm
+    ports:
+      - "5432:5432" # เปิดช่องพอร์ต 5432 ให้หลังบ้าน (FastAPI) วิ่งเข้ามาเชื่อมต่อ
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: always
+
+volumes:
+  postgres_data:</code></pre>
+
+        <div class="question-box">
+            <h4>💡 กรณีที่พอร์ตชน 5432:</h4>
+            <p>หากคุณรันโปรแกรมฐานข้อมูล PostgreSQL ในเครื่อง Windows อยู่แล้วและใช้พอร์ต 5432 เราสามารถปรับตัวเลขหน้าในไฟล์ด้านบนเป็น <code>"5433:5432"</code> เพื่อให้เชื่อมต่อได้โดยไม่ชนกันได้ครับ!</p>
+        </div>
+    </div>
+
+    <!-- แท็บที่ 2: Database Schema -->
+    <div id="tab-db" class="tab-content">
+        <h2>โครงสร้างตารางข้อมูลแชทและการสืบค้น (Database Schema)</h2>
+        <p style="color: var(--text-muted); margin-bottom: 1.5rem;">เมื่อเริ่มต้นการทำงานของหลังบ้าน (FastAPI) โค้ดจะเขียนคำสั่งสั่งให้ฐานข้อมูลสร้างตารางทั้ง 2 ตารางนี้โดยอัตโนมัติเพื่อใช้เก็บเซสชันและจดจำแชทประวัติ</p>
+
+        <span class="badge new">สร้างใหม่</span> <span class="code-title">ตารางข้อมูลทางสัมพันธ์ (Relational Tables)</span>
+        <pre><code>-- 1. ตารางเก็บเซสชันห้องแชทแยกหัวข้อ
+CREATE TABLE chat_sessions (
+    id VARCHAR(255) PRIMARY KEY, -- เก็บไอดี session_id จาก Frontend
+    title VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. ตารางเก็บกล่องข้อความทั้งหมด (สำหรับดึง 5 ประวัติคุยล่าสุดส่งให้ LLM)
+CREATE TABLE chat_messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id VARCHAR(255) REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    role VARCHAR(50) NOT NULL,       -- 'user' หรือ 'assistant'
+    content TEXT NOT NULL,           -- ข้อความจริง
+    thinking TEXT,                  -- บล็อกความรู้สึกนึกคิด &lt;think&gt; ของโมเดล DeepSeek/Typhoon
+    model_name VARCHAR(100),         -- รุ่นโมเดลที่ใช้ตอบแชทรอบนั้นๆ
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- สร้างดัชนีพิเศษเพื่อให้ความเร็วในการเสิร์ชคิวรีดึง 5 ข้อความล่าสุดทำงานได้เร็วที่สุด
+CREATE INDEX idx_messages_session_created ON chat_messages(session_id, created_at DESC);</code></pre>
+    </div>
+
+    <!-- แท็บที่ 3: Proposed Changes -->
+    <div id="tab-code" class="tab-content">
+        <h2>แผนงานปรับปรุงและสร้างไฟล์โค้ดระบบหลังบ้าน (FastAPI)</h2>
+        
+        <ul class="step-list">
+            <li class="step-item">
+                <span class="badge modify">แก้ไข</span> <strong>/backend/requirements.txt</strong>
+                <p>เพิ่มไลบรารี <code>sqlmodel</code>, <code>asyncpg</code> (สำหรับเชื่อมต่อ Postgres แบบ Asynchronous), <code>psycopg2-binary</code> และ <code>llama-index-vector-stores-postgres</code> เข้าไปในระบบ</p>
+            </li>
+            <li class="step-item">
+                <span class="badge modify">แก้ไข</span> <strong>/backend/app/config.py</strong>
+                <p>ลบคอนฟิกเก่า <code>CHROMA_PATH</code> ออก และใส่รายละเอียดการเชื่อมต่อพอร์ต 5432 ของ PostgreSQL เข้ามาแทน</p>
+            </li>
+            <li class="step-item">
+                <span class="badge new">สร้างใหม่</span> <strong>/backend/app/services/database.py</strong>
+                <p>เขียนฟังก์ชันเชื่อมต่อฐานข้อมูล และคำสั่งสั่งให้เปิดใช้งานตัวเวกเตอร์ <code>CREATE EXTENSION IF NOT EXISTS vector;</code> บน PostgreSQL โดยอัตโนมัติเมื่อโปรแกรมรันตัวครั้งแรก</p>
+            </li>
+            <li class="step-item">
+                <span class="badge new">สร้างใหม่</span> <strong>/backend/app/models/db_models.py</strong>
+                <p>ประกาศตัวแปรโครงร่างออบเจกต์ (SQLModel) สำหรับ <code>ChatSession</code> และ <code>ChatMessage</code> เพื่อจัดทำ Schema ให้ตรงกัน</p>
+            </li>
+            <li class="step-item">
+                <span class="badge modify">แก้ไข</span> <strong>/backend/app/services/vector_store.py</strong>
+                <p>แก้ไขโค้ดการทำ Vector Database: เปลี่ยนจากคลังข้อมูลแบบ <code>ChromaVectorStore</code> ย้ายมาเป็นคลังข้อมูลเวกเตอร์ประสิทธิภาพสูงของ <code>PGVectorStore</code> เพื่อจัดเก็บ Embeddings ของ PDF ลงบน PostgreSQL โดยตรง</p>
+            </li>
+            <li class="step-item">
+                <span class="badge modify">แก้ไข</span> <strong>/backend/app/services/llm_service.py</strong>
+                <p>ปรับฟังก์ชัน <code>query_with_context</code>: เพิ่มคำสั่งดึงข้อมูลแชทประวัติย้อนหลัง 5 ข้อความจาก PostgreSQL มาแปลงเป็น LlamaIndex <code>ChatMessage</code> และป้อนเข้าคิวรีคู่กับ <code>CondensePlusContextChatEngine</code> เพื่อทำ RAG พร้อมความจำ</p>
+            </li>
+        </ul>
+    </div>
+
+    <!-- แท็บที่ 4: Verification Plan -->
+    <div id="tab-verify" class="tab-content">
+        <h2>ขั้นตอนการทดสอบและเปิดใช้งานระบบจริง</h2>
+        
+        <ul class="step-list">
+            <li class="step-item">
+                <strong>ขั้นตอนที่ 1: ติดตั้งและเปิดตู้คอนเทนเนอร์ฐานข้อมูล</strong>
+                <p>รันฐานข้อมูล PostgreSQL บน Docker Desktop ด้วยคำสั่ง:</p>
+                <pre style="margin-top: 0.5rem;"><code>docker-compose up -d</code></pre>
+            </li>
+            <li class="step-item">
+                <strong>ขั้นตอนที่ 2: ติดตั้งโมดูลเสริมและรันเซิร์ฟเวอร์หลังบ้าน</strong>
+                <p>สั่งติดตั้งแพ็คเกจเสริมผ่าน pip และตรวจสอบว่า FastAPI สร้างตารางต่างๆ ลงในฐานข้อมูลได้สำเร็จเมื่อรันโปรแกรม</p>
+            </li>
+            <li class="step-item">
+                <strong>ขั้นตอนที่ 3: อัปโหลด PDF และแชททดสอบความสัมพันธ์</strong>
+                <p>เปิดหน้าเว็บเพื่อสร้างเซสชันใหม่ อัปโหลดไฟล์ PDF จากนั้นทดสอบพิมพ์ถามตอบต่อเนื่องกัน เช่น:
+                <br><em>"บทความนี้ใครเป็นคนแต่งหรอ?"</em> -> แชทบอทตอบชื่อผู้เขียน
+                <br><em>"แล้ว<strong>เขา</strong>มีผลงานอื่นอีกไหม?"</em> -> แชทบอทวิเคราะห์คำว่า "เขา" และดึงประวัติผู้เขียนคนเดิมขึ้นมาตอบได้อย่างแม่นยำด้วยฟีเจอร์จดจำแชทประวัติ 5 ลำดับล่าสุด</p>
+            </li>
+        </ul>
+    </div>
+</div>
+
+<script>
+    // สคริปต์สลับการแสดงผลแท็บเพื่องานออกแบบที่สวยงามและใช้งานสะดวก
+    function openTab(evt, tabName) {
+        var i, tabcontent, tablinks;
+        tabcontent = document.getElementsByClassName("tab-content");
+        for (i = 0; i < tabcontent.length; i++) {
+            tabcontent[i].style.display = "none";
+            tabcontent[i].className = tabcontent[i].className.replace(" active", "");
+        }
+        tablinks = document.getElementsByClassName("tab-btn");
+        for (i = 0; i < tablinks.length; i++) {
+            tablinks[i].className = tablinks[i].className.replace(" active", "");
+        }
+        document.getElementById(tabName).style.display = "block";
+        document.getElementById(tabName).className += " active";
+        evt.currentTarget.className += " active";
+    }
+</script>
+</body>
+</html>

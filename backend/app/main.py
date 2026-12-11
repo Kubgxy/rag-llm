@@ -33,7 +33,15 @@ async def lifespan(app: FastAPI):
     # Startup
     print("🚀 กำลัง startup backend...")
 
+    # Initialize PostgreSQL Database (pgvector & tables)
+    from app.services.database import init_db
+    try:
+        init_db()
+    except Exception as e:
+        print(f"❌ [Startup Error] ฐานข้อมูลเชื่อมต่อล้มเหลว: {e}")
+
     ensure_playwright_installed()
+
 
     print(f"📦 โหลด Embedding Model: {settings.EMBEDDING_MODEL}")
 

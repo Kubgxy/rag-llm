@@ -1,8 +1,10 @@
 from fastapi import APIRouter, HTTPException, Request
 import asyncio
 import re
+from datetime import datetime
 from app.schemas import ChatRequest, ChatResponse, ChatTitleRequest, CompareRequest, CompareResponse
 from app.services import llm_service, runtime_manager
+
 
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
@@ -108,6 +110,43 @@ async def suggest_title(request: ChatTitleRequest):
         # Return fallback title
         fallback_title = request.query[:30].strip()
         return {"title": fallback_title}
+
+
+@router.put("/session/{session_id}/title")
+async def update_session_title(session_id: str, request_data: dict):
+    """
+    บันทึกหรืออัปเดตชื่อเรื่องของห้องแชทใน PostgreSQL
+
+    Args:
+        session_id: Session ID
+        request_data: dict ที่มี key 'title'
+    """
+    title = request_data.get("title")
+    if not title:
+        raise HTTPException(status_code=400, detail="กรุณาระบุชื่อเรื่อง (title)")
+
+    from app.services.database import engine
+    from app.models.db_models import ChatSession
+    from sqlmodel import Session as SQLSession
+
+    try:
+        with SQLSession(engine) as db_session:
+            session_obj = db_session.get(ChatSession, session_id)
+            if not session_obj:
+                session_obj = ChatSession(id=session_id, title=title)
+            else:
+                session_obj.title = title
+                session_obj.updated_at = datetime.utcnow()
+            
+            db_session.add(session_obj)
+            db_session.commit()
+            print(f"📝 [Database] อัปเดตหัวข้อเซสชัน {session_id} เป็น: '{title}'")
+            
+        return {"status": "success", "session_id": session_id, "title": title}
+    except Exception as e:
+        print(f"❌ [Database Error] ไม่สามารถอัปเดตชื่อเซสชันได้: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"เกิดข้อผิดพลาด: {str(e)}")
+
 
 
 @router.post("/compare", response_model=CompareResponse)

@@ -1,15 +1,23 @@
 import asyncio
 import time
-from typing import Dict, Any, Set
+from typing import Dict, Any, Set, List
 import httpx
+from datetime import datetime
 from llama_index.llms.ollama import Ollama
 from llama_index.core import VectorStoreIndex
+from llama_index.core.llms import ChatMessage as LlamaChatMessage, MessageRole
+from llama_index.core.chat_engine import CondensePlusContextChatEngine
 from app.config import settings
 from app.services.vector_store import vector_store_service
 from llama_index.retrievers.bm25 import BM25Retriever
 from llama_index.core.retrievers import QueryFusionRetriever
 from app.services.flashrank_reranker import FlashrankReranker
-from llama_index.core.query_engine import RetrieverQueryEngine
+
+# นำเข้าเครื่องมือคิวรีฐานข้อมูลและโมเดล Relational
+from sqlmodel import Session as SQLSession, select
+from app.services.database import engine
+from app.models.db_models import ChatSession, ChatMessage
+
 
 class LLMService:
     """Service สำหรับจัดการ LLM Operations"""
@@ -76,7 +84,6 @@ class LLMService:
         if target_models:
             models.update([m for m in target_models if isinstance(m, str) and m.strip()])
         else:
-            # fallback เมื่อ frontend ไม่ส่ง model มา
             models.update(self._known_models())
 
         models = sorted(models)
@@ -88,7 +95,6 @@ class LLMService:
 
         with httpx.Client(timeout=45.0) as client:
             for model_name in models:
-                # 1) Unload runner เดิม
                 try:
                     unload_payload = {
                         "model": model_name,
@@ -100,7 +106,6 @@ class LLMService:
                 except Exception as e:
                     print(f"⚠️ [Runtime Sync] unload ไม่สำเร็จ ({model_name}): {e}")
 
-                # 2) Warmup เฉพาะตอนใช้ GPU
                 if runtime_device == "gpu":
                     try:
                         warm_payload = {
@@ -140,9 +145,6 @@ class LLMService:
         """
         ถ้า runtime ปัจจุบันเป็น GPU และเจอ memory/runtime error
         จะสลับระบบเป็น CPU อัตโนมัติพร้อมล้าง cache
-
-        Returns:
-            bool: True หากมีการ fallback สำเร็จ
         """
         from app.services.runtime_manager import runtime_manager
 
@@ -158,15 +160,7 @@ class LLMService:
         return True
 
     def get_llm(self, model_name: str) -> Ollama:
-        """
-        สร้างหรือดึง LLM instance จาก cache
-
-        Args:
-            model_name: ชื่อโมเดลที่ต้องการใช้
-
-        Returns:
-            Ollama LLM instance
-        """
+        """สร้างหรือดึง LLM instance จาก cache"""
         from app.services.runtime_manager import runtime_manager
 
         runtime_device = runtime_manager.get_runtime()
@@ -176,7 +170,6 @@ class LLMService:
             print(f"🤖 กำลังสร้าง LLM instance สำหรับ: {model_name} (runtime={runtime_device})")
             additional_kwargs = {"num_ctx": settings.LLM_NUM_CTX}
 
-            # บังคับ CPU ด้วย num_gpu=0; โหมด GPU ให้ Ollama ใช้ค่าตามระบบ/คอนฟิก
             if runtime_device == "cpu":
                 additional_kwargs["num_gpu"] = 0
                 additional_kwargs["num_ctx"] = min(settings.LLM_NUM_CTX, settings.CPU_LLM_NUM_CTX)
@@ -184,7 +177,6 @@ class LLMService:
             else:
                 if settings.OLLAMA_NUM_GPU >= 0:
                     additional_kwargs["num_gpu"] = settings.OLLAMA_NUM_GPU
-                # สำหรับ GPU ให้ปลดล็อกความยาวคำตอบ 8192 tokens เพื่อให้จัด JSON สไลด์หลายหน้าได้ยาวละเอียด ไม่โดนหั่นครึ่งทาง
                 additional_kwargs["num_predict"] = 8192
 
             print(f"   ⚙️ Ollama options: {additional_kwargs}")
@@ -206,14 +198,14 @@ class LLMService:
         top_k: int = None
     ) -> Dict[str, Any]:
         """
-        ถามคำถามโดยใช้ context จาก Vector Store
+        ถามคำถามโดยใช้ context จาก Vector Store และดึงแชทประวัติสนทนา 5 ข้อความล่าสุดจาก PostgreSQL
 
         Args:
-            query: คำถามที่ต้องการถาม
-            session_id: Session ID สำหรับดึง context
+            query: คำถามปัจจุบันที่ต้องการถาม
+            session_id: Session ID สำหรับดึง context และประวัติการคุย
             model_name: ชื่อโมเดลที่ต้องการใช้
             search_query: ข้อความเพิ่มเติมในการค้นหา
-            top_k: จำนวน chunk ที่ต้องการดึง (ถ้าระบุ จะใช้แทนค่า default ของระบบ)
+            top_k: จำนวน chunk ที่ต้องการดึง
 
         Returns:
             Dict with 'thinking' (optional) and 'answer' keys
@@ -222,45 +214,67 @@ class LLMService:
         
         start_time = time.time()
         print(f"💬 [Query] {session_id}: {query}")
+
+        # -------------------------------------------------------------
+        # 1. จัดการประวัติการแชท (Chat Memory) บน PostgreSQL
+        # -------------------------------------------------------------
+        chat_history: List[LlamaChatMessage] = []
         
-        # กำหนด top_k ตาม runtime หรือ custom top_k
+        # เชื่อมต่อ PostgreSQL เพื่อเตรียมห้องแชทและคิวรีประวัติ
+        with SQLSession(engine) as db_session:
+            # 1.1 ตรวจสอบความถูกต้องของเซสชันห้องแชท (ถ้าไม่มีให้สร้างใหม่เพื่อเลี่ยงคีย์นอกระเบิด)
+            db_session_obj = db_session.get(ChatSession, session_id)
+            if not db_session_obj:
+                fallback_title = query[:25] + "..." if len(query) > 25 else query
+                db_session_obj = ChatSession(id=session_id, title=fallback_title)
+                db_session.add(db_session_obj)
+                db_session.commit()
+                print(f"   ➕ [Database] สร้างห้องแชทใหม่ใน DB: {session_id} ('{fallback_title}')")
+            
+            # 1.2 คิวรีหาประวัติการคุยล่าสุด 5 ข้อความ
+            statement = select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.created_at.desc()).limit(5)
+            messages = db_session.exec(statement).all()
+            
+            # เรียงประวัติจากย้อนหลัง กลับเป็น "เก่าไปใหม่" เพื่อป้อนให้ LlamaIndex อย่างสอดคล้อง
+            messages.reverse()
+            
+            for msg in messages:
+                role = MessageRole.USER if msg.role == "user" else MessageRole.ASSISTANT
+                chat_history.append(LlamaChatMessage(role=role, content=msg.content))
+            
+            print(f"   🧠 [Memory] ดึงประวัติแชทล่าสุดสำเร็จ: {len(chat_history)} ข้อความ")
+
+        # -------------------------------------------------------------
+        # 2. ปรับแต่งและดึงบริบทเอกสาร (Vector & Hybrid Search)
+        # -------------------------------------------------------------
         current_runtime = runtime_manager.get_runtime()
         if top_k is not None:
             effective_top_k = top_k
-            print(f"   🎯 Custom Mode: ใช้ custom top_k={effective_top_k} สำหรับสรุปภาพรวมเอกสาร")
+            print(f"   🎯 Custom Mode: ใช้ custom top_k={effective_top_k}")
         elif current_runtime == "cpu":
             effective_top_k = settings.CPU_SIMILARITY_TOP_K
-            print(f"   ⚡ CPU Mode: ใช้ top_k={effective_top_k} เพื่อลด context")
+            print(f"   ⚡ CPU Mode: ใช้ top_k={effective_top_k}")
         else:
             effective_top_k = settings.SIMILARITY_TOP_K
 
-        # ดึง Storage Context สำหรับ session นี้
         t1 = time.time()
         storage_context = vector_store_service.get_session_storage(session_id)
         print(f"   ⏱️ Get storage: {time.time() - t1:.2f}s")
 
-        # สร้าง Index จาก Vector Store
         t1 = time.time()
         index = VectorStoreIndex.from_vector_store(
             vector_store=storage_context.vector_store
         )
         print(f"   ⏱️ Create index: {time.time() - t1:.2f}s")
 
-        # 1. Vector Retriever - ใช้ effective_top_k ที่กำหนดตาม runtime
         vector_retriever = index.as_retriever(similarity_top_k=effective_top_k)
-
-        # 2. BM25 Retriever
         bm25_retriever = vector_store_service.get_bm25_retriever(session_id)
 
-        # ดึง LLM มาเตรียมไว้สำหรับ Retriever / Synthesizer
         llm = self.get_llm(model_name)
 
-        # 4. FlashRank Reranker (Cross-Encoder)
         if hasattr(self, 'reranker') and self.reranker:
-            # Update top_n if it differs from current effective_top_k
             if self.reranker.top_n != effective_top_k:
-                print(f"🔧 Updating FlashRank top_n from {self.reranker.top_n} to {effective_top_k}")
-                # Create new instance with updated top_n
+                print(f"🔧 Updating FlashRank top_n to {effective_top_k}")
                 import os
                 cache_dir = os.path.join(vector_store_service.bm25_persist_dir, "flashrank_models")
                 self.reranker = FlashrankReranker(
@@ -269,13 +283,11 @@ class LLMService:
                     cache_dir=cache_dir
                 )
             node_postprocessors = [self.reranker]
-            print(f"🎯 [Rerank] ใช้งาน FlashRank Model : {settings.FLASHRANK_MODEL}")
+            print(f"🎯 [Rerank] ใช้งาน FlashRank : {settings.FLASHRANK_MODEL}")
         else:
-            print(f"⚠️ [Rerank] ไม่พบ FlashRank Model ในระบบ")
             node_postprocessors = []
 
         from llama_index.core import PromptTemplate
-        from llama_index.core.query_engine import RetrieverQueryEngine
 
         QA_PROMPT_TMPL = (
             "ข้อมูลจากเอกสาร (Context information) อยู่ด้านล่างนี้\n"
@@ -291,11 +303,10 @@ class LLMService:
         )
         qa_template = PromptTemplate(QA_PROMPT_TMPL)
 
-        # สร้าง Query Engine แบบกำหนดเองให้ใช้ Fusion Retriever + Reranker + Prompt
-        # llama-index's custom Prompting via synthesize
-        from llama_index.core.response_synthesizers import get_response_synthesizer
-
-        def build_query_engine(active_llm):
+        # -------------------------------------------------------------
+        # 3. จัดสร้าง Chat Engine ย่อยคำถามด้วยประวัติสนทนา (Condense Engine)
+        # -------------------------------------------------------------
+        def build_chat_engine(active_llm):
             if bm25_retriever:
                 print("🚀 [Hybrid Search] ใช้งาน Keyword BM25 + Vector")
                 retriever = QueryFusionRetriever(
@@ -306,46 +317,48 @@ class LLMService:
                     similarity_top_k=effective_top_k
                 )
             else:
-                print("⚠️ [Search] ไม่พบ BM25 Index, ใช้เฉพาะ Vector Search ธรรมดา")
+                print("⚠️ [Search] ไม่พบ BM25 Index, ใช้เฉพาะ Vector Search")
                 retriever = vector_retriever
 
-            response_synthesizer = get_response_synthesizer(
-                llm=active_llm,
-                text_qa_template=qa_template
-            )
-
-            return RetrieverQueryEngine(
+            # เปลี่ยนมาใช้ CondensePlusContextChatEngine แทนที่ RetrieverQueryEngine
+            return CondensePlusContextChatEngine.from_defaults(
                 retriever=retriever,
-                response_synthesizer=response_synthesizer,
+                llm=active_llm,
+                text_qa_template=qa_template,
                 node_postprocessors=node_postprocessors
             )
 
-        query_engine = build_query_engine(llm)
-        print(f"   ⏱️ Create query engine: {time.time() - t1:.2f}s")
+        chat_engine = build_chat_engine(llm)
+        print(f"   ⏱️ Create chat engine: {time.time() - t1:.2f}s")
 
-        # Query
         print(f"🤖 [LLM] กำลังคิดคำตอบด้วย {model_name}...")
         t1 = time.time()
 
-        from llama_index.core import QueryBundle
-        target_query = QueryBundle(query_str=query, custom_embedding_strs=[search_query]) if search_query else query
-
+        # เรียกสืบค้นแชทผ่านเธรดพูลเพื่อไม่ให้บล็อก Async Event Loop
         try:
-            response = await asyncio.to_thread(query_engine.query, target_query)
+            response = await asyncio.to_thread(
+                chat_engine.chat, 
+                message=query, 
+                chat_history=chat_history
+            )
         except Exception as e:
-            # ถ้า GPU memory ไม่พอ ให้ fallback CPU อัตโนมัติและ retry 1 ครั้ง
             if self.fallback_to_cpu_if_needed(e):
                 llm = self.get_llm(model_name)
-                query_engine = build_query_engine(llm)
-                response = await asyncio.to_thread(query_engine.query, target_query)
+                chat_engine = build_chat_engine(llm)
+                response = await asyncio.to_thread(
+                    chat_engine.chat, 
+                    message=query, 
+                    chat_history=chat_history
+                )
             else:
                 raise
+                
         llm_time = time.time() - t1
         print(f"   ⏱️ LLM response: {llm_time:.2f}s")
 
         response_text = str(response)
 
-        # Extract thinking blocks from response
+        # แยกบล็อกการคิดวิเคราะห์ (Thinking Blocks) ของ DeepSeek/Ollama
         thinking = None
         answer = response_text
 
@@ -353,7 +366,6 @@ class LLMService:
             start_idx = response_text.find('<think>')
             end_idx = response_text.find('</think>') + len('</think>')
             thinking = response_text[start_idx:end_idx]
-            # Remove thinking from answer
             answer = (response_text[:start_idx] + response_text[end_idx:]).strip()
             print(f"🧠 [Thinking] พบ thinking blocks: {len(thinking)} chars")
         else:
@@ -362,7 +374,38 @@ class LLMService:
         total_time = time.time() - start_time
         print(f"✅ [Response] ตอบคำถามเรียบร้อย ({total_time:.2f}s total)")
         
-        # ถอด source citations
+        # -------------------------------------------------------------
+        # 4. บันทึกคำถามและคำตอบใหม่ลง PostgreSQL (Save messages)
+        # -------------------------------------------------------------
+        with SQLSession(engine) as db_session:
+            # 4.1 บันทึกคำถามผู้ใช้
+            user_msg = ChatMessage(
+                session_id=session_id,
+                role="user",
+                content=query
+            )
+            db_session.add(user_msg)
+            
+            # 4.2 บันทึกคำตอบของ AI
+            assistant_msg = ChatMessage(
+                session_id=session_id,
+                role="assistant",
+                content=answer,
+                thinking=thinking,
+                model_name=model_name
+            )
+            db_session.add(assistant_msg)
+            
+            # 4.3 อัปเดต timestamp ของเซสชัน
+            db_session_obj = db_session.get(ChatSession, session_id)
+            if db_session_obj:
+                db_session_obj.updated_at = datetime.utcnow()
+                db_session.add(db_session_obj)
+                
+            db_session.commit()
+            print(f"💾 [Database] บันทึกคำถาม-คำตอบลงฐานข้อมูลแชทสำเร็จ")
+
+        # ถอดแหล่งอ้างอิงเอกสาร (Citations)
         citations = []
         if hasattr(response, 'source_nodes') and response.source_nodes:
             seen_sources = set()

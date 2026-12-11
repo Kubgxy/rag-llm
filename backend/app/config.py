@@ -21,8 +21,21 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploaded_docs"
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
 
-    # Chroma settings
-    CHROMA_PATH: str = "./chroma_local_data"
+    # PostgreSQL settings
+    POSTGRES_HOST: str = "localhost"
+    POSTGRES_PORT: int = 5433
+    POSTGRES_USER: str = "postgres"
+    POSTGRES_PASSWORD: str = "postgres"
+    POSTGRES_DB: str = "rag_llm"
+
+    @property
+    def DATABASE_URL(self) -> str:
+        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+
+    @property
+    def ASYNC_DATABASE_URL(self) -> str:
+        return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+
 
     # Ollama settings
     OLLAMA_HOST: str = "http://localhost:11434"
